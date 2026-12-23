@@ -364,7 +364,8 @@ void test_a4_int4_nf4(Context& ctx) {
     for (QuantKind kind : {QuantKind::NF4, QuantKind::INT4Sym}) {
         // GEMV (rows=1 & rows=4, aligned + odd N)
         for (auto [rows, N, K, gs] : std::vector<std::tuple<int, int, int, int>>{
-                 {1, 512, 1024, 64}, {4, 137, 192, 64}, {1, 129, 130, 32}}) {
+                 {1, 512, 1024, 64}, {4, 137, 192, 64}, {1, 129, 130, 32},
+                 {2, 129, 192, 64}, {3, 137, 192, 64}}) {
             arena.reset();
             std::vector<float> hWf(N * K);
             fill_f32(hWf, 801 + N);
@@ -508,6 +509,49 @@ void test_a4_int4_nf4(Context& ctx) {
         }
         check_true(errs == 0, "A3: misaligned A/W inputs take generic GEMM fallback (eager + L0)");
     }
+
+    // A4: rows == 3 dispatch for the INT4Sym GEMV L0 fallback (K % 256 != 0 forces the
+    // generic Gemv4BitKernel path instead of the ESIMD kernels).
+    {
+        const int rows = 3, N = 137, K = 192, gs = 64;
+        arena.reset();
+        std::vector<float> hWf(N * K);
+        fill_f32(hWf, 1201 + N);
+        std::vector<uint8_t> hWp;
+        std::vector<float> hSc;
+        quantize_int4_sym_host(hWf.data(), N, K, gs, hWp, hSc);
+        std::vector<float> hWdq = dequant_ref(QuantKind::INT4Sym, hWp, hSc, N, K, gs);
+        std::vector<bf16> hX(rows * K), hY(rows * N);
+        fill_bf16(hX, 1202 + rows);
+        auto dWp = TensorView::make_2d(arena.allocate(hWp.size(), 256), N, K / 2, DType::U8);
+        auto dSc = TensorView::make_2d(arena.allocate(hSc.size() * 4, 256), N, (K + gs - 1) / gs, DType::F32);
+        auto dX = TensorView::make_2d(arena.allocate(hX.size() * 2, 256), rows, K, DType::BF16);
+        auto dY = TensorView::make_2d(arena.allocate(hY.size() * 2, 256), rows, N, DType::BF16);
+        ctx.copy_sync(dWp.data, hWp.data(), dWp.nbytes());
+        ctx.copy_sync(dSc.data, hSc.data(), dSc.nbytes());
+        ctx.copy_sync(dX.data, hX.data(), dX.nbytes());
+
+        DeviceArena work(ctx, 4 * 1024 * 1024);
+        GraphBuilder gb(ctx, work);
+        auto tW = gb.bind_external(dWp), tS = gb.bind_external(dSc), tX = gb.bind_external(dX), tY = gb.bind_external(dY);
+        gb.gemv_int4_bf16(tW, tS, tX, gs, tY);
+        ExecutableGraph g = gb.compile(true);
+        g.replay(true);
+        ctx.copy_sync(hY.data(), dY.data, dY.nbytes());
+
+        int errs = 0;
+        for (int r = 0; r < rows; ++r) {
+            for (int n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k)
+                    acc += static_cast<double>(static_cast<float>(hX[r * K + k])) * hWdq[n * K + k];
+                float ref = static_cast<float>(bf16(static_cast<float>(acc)));
+                if (!(std::abs(static_cast<float>(hY[r * N + n]) - ref) <= 2e-2f + 2e-2f * std::abs(ref))) ++errs;
+            }
+        }
+        check_true(errs == 0, "A4: INT4Sym L0 GEMV rows==3 dispatch 0 errors");
+    }
+
     std::printf("  [PASS] Test A4 (NF4 + INT4Sym GEMV & ESIMD XMX GEMM aligned + odd: 0 errors)\n");
 }
 
@@ -2294,7 +2338,9 @@ void test_f5_esimd_nf4_gdn_argmax(Context& ctx) {
     // 2. ESIMD NF4 GateUpSwiGLU GEMV (regular fused, custom LUT KSplit=2 unaligned tail, wide FFN ff_dim=4096)
     for (auto [ff_dim, K, rows, scale_bf16, use_custom] : std::vector<std::tuple<int, int, int, bool, bool>>{
              {512, 512, 1, true, false}, {512, 512, 2, false, false}, {4096, 512, 1, true, false},
-             {33, 4096, 1, false, true}, {33, 4096, 1, true, true}}) {
+             {33, 4096, 1, false, true}, {33, 4096, 1, true, true},
+             // A4: F32-absmax fallback path (K % 256 != 0) with multi-row batches
+             {512, 128, 2, false, false}, {512, 128, 3, false, false}}) {
         arena.reset();
         const int N2 = 2 * ff_dim;
         const float* lut = use_custom ? custom_lut : kDefaultNf4QuantMap.data();

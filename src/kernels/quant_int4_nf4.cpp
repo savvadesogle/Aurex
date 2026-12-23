@@ -2670,6 +2670,10 @@ void gemv_int4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& 
         ctx.sycl_queue().parallel_for(
             ndr, Gemv4BitKernel<QuantKind::INT4Sym, 2>{W_packed.ptr<uint8_t>(), scales.ptr<float>(),
                                                        x.ptr<bf16>(), y.ptr<bf16>(), N, K, group_size, 2});
+    } else if (rows == 3) {
+        ctx.sycl_queue().parallel_for(
+            ndr, Gemv4BitKernel<QuantKind::INT4Sym, 3>{W_packed.ptr<uint8_t>(), scales.ptr<float>(),
+                                                       x.ptr<bf16>(), y.ptr<bf16>(), N, K, group_size, 3});
     } else if (rows == 4) {
         ctx.sycl_queue().parallel_for(
             ndr, Gemv4BitKernel<QuantKind::INT4Sym, 4>{W_packed.ptr<uint8_t>(), scales.ptr<float>(),
@@ -2886,6 +2890,37 @@ std::string append_gemv_nf4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_l
     return append_gemv_4bit_impl<QuantKind::NF4, 0>(ctx, cmd_list, W_packed, absmax, x, y, group_size, rows);
 }
 
+namespace {
+
+// Launches the F32-absmax fallback GEMV for `StaticRows` rows of X into Y.
+template <int StaticRows>
+std::string append_gemv_nf4_gate_up_swiglu_kernel_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                                     const uint8_t* wp, const float* sp,
+                                                     const float* qp, const bf16* xp, bf16* yp,
+                                                     int ff_dim, int K, int group_size) {
+    const std::string key = "gemv_nf4_gate_up_swiglu_r" + std::to_string(StaticRows);
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry()
+            .get_or_load<GemvNf4GateUpSwiGLUKernel<StaticRows>>(ctx, key, 8)
+            .ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "nf4_gu arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "nf4_gu arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(qp), &qp), "nf4_gu arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(xp), &xp), "nf4_gu arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(yp), &yp), "nf4_gu arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(ff_dim), &ff_dim), "nf4_gu arg5");
+    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "nf4_gu arg6");
+    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(group_size), &group_size), "nf4_gu arg7");
+    const uint32_t wgs = static_cast<uint32_t>((ff_dim + 15) / 16);
+    ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(nf4_gu)");
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(nf4_gu)");
+    return key;
+}
+
+} // namespace
+
 std::string append_gemv_nf4_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                                    const TensorView& W_packed, const TensorView& absmax,
                                                    const TensorView& x, const TensorView& y,
@@ -2913,23 +2948,23 @@ std::string append_gemv_nf4_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list
         throw AurexException("append_gemv_nf4_gate_up_swiglu_bf16_l0 with BF16 absmax requires group_size==64, K%256==0, rows in 1..4, aligned buffers");
     }
     const float* sp = absmax.ptr<float>();
-    ze_kernel_handle_t zk =
-        ctx.kernel_registry()
-            .get_or_load<GemvNf4GateUpSwiGLUKernel<1>>(ctx, "gemv_nf4_gate_up_swiglu_r1", 8)
-            .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "nf4_gu arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "nf4_gu arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(qp), &qp), "nf4_gu arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(xp), &xp), "nf4_gu arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(yp), &yp), "nf4_gu arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(ff_dim), &ff_dim), "nf4_gu arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "nf4_gu arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(group_size), &group_size), "nf4_gu arg7");
-    const uint32_t wgs = static_cast<uint32_t>((ff_dim + 15) / 16);
-    ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(nf4_gu)");
-    ze_group_count_t d{wgs, 1, 1};
-    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
-             "append(nf4_gu)");
+    // The fallback kernel takes its row count as a template parameter; dispatch the
+    // supported 1..4 rows instead of always launching the single-row instantiation.
+    if (rows == 1) {
+        (void)append_gemv_nf4_gate_up_swiglu_kernel_l0<1>(ctx, cmd_list, wp, sp, qp, xp, yp, ff_dim, K, group_size);
+    } else if (rows == 2) {
+        (void)append_gemv_nf4_gate_up_swiglu_kernel_l0<2>(ctx, cmd_list, wp, sp, qp, xp, yp, ff_dim, K, group_size);
+    } else if (rows == 3) {
+        (void)append_gemv_nf4_gate_up_swiglu_kernel_l0<3>(ctx, cmd_list, wp, sp, qp, xp, yp, ff_dim, K, group_size);
+    } else if (rows == 4) {
+        (void)append_gemv_nf4_gate_up_swiglu_kernel_l0<4>(ctx, cmd_list, wp, sp, qp, xp, yp, ff_dim, K, group_size);
+    } else {
+        for (int r = 0; r < rows; ++r) {
+            (void)append_gemv_nf4_gate_up_swiglu_kernel_l0<1>(
+                ctx, cmd_list, wp, sp, qp, xp + static_cast<size_t>(r) * K,
+                yp + static_cast<size_t>(r) * ff_dim, ff_dim, K, group_size);
+        }
+    }
     return "gemv_nf4_gate_up_swiglu";
 }
 
@@ -2960,6 +2995,7 @@ std::string append_gemv_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_
     }
     if (rows == 1) return append_gemv_4bit_impl<QuantKind::INT4Sym, 1>(ctx, cmd_list, W_packed, scales, x, y, group_size, 1);
     if (rows == 2) return append_gemv_4bit_impl<QuantKind::INT4Sym, 2>(ctx, cmd_list, W_packed, scales, x, y, group_size, 2);
+    if (rows == 3) return append_gemv_4bit_impl<QuantKind::INT4Sym, 3>(ctx, cmd_list, W_packed, scales, x, y, group_size, 3);
     if (rows == 4) return append_gemv_4bit_impl<QuantKind::INT4Sym, 4>(ctx, cmd_list, W_packed, scales, x, y, group_size, 4);
     return append_gemv_4bit_impl<QuantKind::INT4Sym, 0>(ctx, cmd_list, W_packed, scales, x, y, group_size, rows);
 }
