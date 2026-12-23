@@ -2776,6 +2776,9 @@ void gemm_int4_bf16(Context& ctx, const TensorView& A,
     if ((K & 1) != 0 || W_packed.shape[1] * 2 != K || C.shape[0] != M || C.shape[1] != N) {
         throw AurexException("gemm_int4_bf16 dimension mismatch");
     }
+    if (detail::try_esimd_int4_gemm_bf16(ctx, A, W_packed, scales, C, group_size)) {
+        return;
+    }
     const bool fast_ok = (M % kQFBM == 0) && (N % kQFBN == 0) && (K % kQFBK == 0) && group_size == 64 &&
                          esimd_fast_gemm_aligned(A.ptr<bf16>(), W_packed.ptr<uint8_t>());
     if (fast_ok) {
@@ -3048,6 +3051,10 @@ std::string append_gemm_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_
                                      const TensorView& A, const TensorView& W_packed,
                                      const TensorView& scales, const TensorView& C,
                                      int group_size) {
+    std::string label;
+    if (detail::try_append_esimd_int4_gemm_bf16_l0(ctx, cmd_list, A, W_packed, scales, C, group_size, label)) {
+        return label;
+    }
     if (scales.dtype == DType::BF16) {
         return append_gemm_4bit_nomap_impl<QuantKind::INT4Sym, true>(ctx, cmd_list, A, W_packed, scales, C, group_size);
     }
