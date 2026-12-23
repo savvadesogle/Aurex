@@ -935,6 +935,14 @@ struct Gemm4BitFastEsimdKernel {
     }
 };
 
+// Gemm4BitFastEsimdKernel loads A with esimd::overaligned<64> and W_packed with
+// esimd::overaligned<16>; misaligned base pointers are undefined behavior. Callers
+// fall back to the generic dpasw kernel unless both pointers are suitably aligned.
+inline bool esimd_fast_gemm_aligned(const bf16* A, const uint8_t* W_packed) {
+    return ((reinterpret_cast<uintptr_t>(A) & 63u) == 0) &&
+           ((reinterpret_cast<uintptr_t>(W_packed) & 15u) == 0);
+}
+
 template <QuantKind Kind, bool ScaleBf16 = false>
 std::string append_gemm_4bit_nomap_impl(Context& ctx, ze_command_list_handle_t cmd_list,
                                         const TensorView& A, const TensorView& W_packed,
@@ -948,7 +956,8 @@ std::string append_gemm_4bit_nomap_impl(Context& ctx, ze_command_list_handle_t c
     const int K = static_cast<int>(A.shape[1]);
     const int N = static_cast<int>(W_packed.shape[0]);
 
-    if ((M % kQFBM == 0) && (N % kQFBN == 0) && (K % kQFBK == 0) && group_size == 64) {
+    if ((M % kQFBM == 0) && (N % kQFBN == 0) && (K % kQFBK == 0) && group_size == 64 &&
+        esimd_fast_gemm_aligned(ap, wp)) {
         const int grid_m = M / kQFBM;
         const int grid_n = N / kQFBN;
         const std::string key =
@@ -2731,7 +2740,8 @@ void gemm_nf4_bf16(Context& ctx, const TensorView& A,
             ndr, Gemm4BitEsimdDpaswKernel<QuantKind::NF4, true>{
                      A.ptr<bf16>(), W_packed.ptr<uint8_t>(), absmax.ptr<float>(),
                      quant_map->ptr<float>(), C.ptr<bf16>(), M, N, K, group_size});
-    } else if ((M % kQFBM == 0) && (N % kQFBN == 0) && (K % kQFBK == 0) && group_size == 64) {
+    } else if ((M % kQFBM == 0) && (N % kQFBN == 0) && (K % kQFBK == 0) && group_size == 64 &&
+               esimd_fast_gemm_aligned(A.ptr<bf16>(), W_packed.ptr<uint8_t>())) {
         const int fgrid_m = M / kQFBM;
         const int fgrid_n = N / kQFBN;
         ctx.sycl_queue().parallel_for(
@@ -2762,7 +2772,8 @@ void gemm_int4_bf16(Context& ctx, const TensorView& A,
     if ((K & 1) != 0 || W_packed.shape[1] * 2 != K || C.shape[0] != M || C.shape[1] != N) {
         throw AurexException("gemm_int4_bf16 dimension mismatch");
     }
-    const bool fast_ok = (M % kQFBM == 0) && (N % kQFBN == 0) && (K % kQFBK == 0) && group_size == 64;
+    const bool fast_ok = (M % kQFBM == 0) && (N % kQFBN == 0) && (K % kQFBK == 0) && group_size == 64 &&
+                         esimd_fast_gemm_aligned(A.ptr<bf16>(), W_packed.ptr<uint8_t>());
     if (fast_ok) {
         const int fgrid_m = M / kQFBM;
         const int fgrid_n = N / kQFBN;

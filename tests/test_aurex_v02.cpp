@@ -451,6 +451,63 @@ void test_a4_int4_nf4(Context& ctx) {
             check_true(errs == 0, "4-bit ESIMD XMX GEMM 0 errors");
         }
     }
+
+    // A3: misaligned base pointers must bypass Gemm4BitFastEsimdKernel (overaligned<64>/<16>
+    // loads are UB there) and take the generic dpasw fallback for eager and L0 paths.
+    for (QuantKind kind : {QuantKind::NF4, QuantKind::INT4Sym}) {
+        const int M = 64, N = 64, K = 128, gs = 64;
+        arena.reset();
+        std::vector<float> hWf(N * K);
+        fill_f32(hWf, 1101 + M);
+        std::vector<uint8_t> hWp;
+        std::vector<float> hSc;
+        if (kind == QuantKind::NF4) quantize_nf4_host(hWf.data(), N, K, gs, hWp, hSc);
+        else quantize_int4_sym_host(hWf.data(), N, K, gs, hWp, hSc);
+        std::vector<float> hWdq = dequant_ref(kind, hWp, hSc, N, K, gs);
+        std::vector<bf16> hA(M * K), hCe(M * N), hCg(M * N);
+        fill_bf16(hA, 1102 + N);
+
+        // +4B offsets: still 4B-aligned for the generic kernel's scalar/uint32 loads,
+        // but neither 64B-aligned (A) nor 16B-aligned (W_packed).
+        uint8_t* raw_a = static_cast<uint8_t*>(arena.allocate(hA.size() * 2 + 64, 256));
+        uint8_t* raw_w = static_cast<uint8_t*>(arena.allocate(hWp.size() + 64, 256));
+        auto dA = TensorView::make_2d(raw_a + 4, M, K, DType::BF16);
+        auto dWp = TensorView::make_2d(raw_w + 4, N, K / 2, DType::U8);
+        auto dSc = TensorView::make_2d(arena.allocate(hSc.size() * 4, 256), N, (K + gs - 1) / gs, DType::F32);
+        auto dCe = TensorView::make_2d(arena.allocate(hCe.size() * 2, 256), M, N, DType::BF16);
+        auto dCg = TensorView::make_2d(arena.allocate(hCg.size() * 2, 256), M, N, DType::BF16);
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dWp.data, hWp.data(), dWp.nbytes());
+        ctx.copy_sync(dSc.data, hSc.data(), dSc.nbytes());
+
+        if (kind == QuantKind::NF4) gemm_nf4_bf16(ctx, dA, dWp, dSc, dCe, gs);
+        else gemm_int4_bf16(ctx, dA, dWp, dSc, dCe, gs);
+        ctx.sync_compute();
+        ctx.copy_sync(hCe.data(), dCe.data, dCe.nbytes());
+
+        DeviceArena work(ctx, 4 * 1024 * 1024);
+        GraphBuilder gb(ctx, work);
+        auto tA = gb.bind_external(dA), tW = gb.bind_external(dWp), tS = gb.bind_external(dSc), tC = gb.bind_external(dCg);
+        if (kind == QuantKind::NF4) gb.gemm_nf4_bf16(tA, tW, tS, gs, {}, tC);
+        else gb.gemm_int4_bf16(tA, tW, tS, gs, tC);
+        ExecutableGraph g = gb.compile(true);
+        g.replay(true);
+        ctx.copy_sync(hCg.data(), dCg.data, dCg.nbytes());
+
+        int errs = 0;
+        for (int r = 0; r < M; ++r) {
+            for (int n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k)
+                    acc += static_cast<double>(static_cast<float>(hA[r * K + k])) * hWdq[n * K + k];
+                float ref = static_cast<float>(bf16(static_cast<float>(acc)));
+                const float tol = 3e-2f + 3e-2f * std::abs(ref);
+                if (!(std::abs(static_cast<float>(hCe[r * N + n]) - ref) <= tol)) ++errs;
+                if (!(std::abs(static_cast<float>(hCg[r * N + n]) - ref) <= tol)) ++errs;
+            }
+        }
+        check_true(errs == 0, "A3: misaligned A/W inputs take generic GEMM fallback (eager + L0)");
+    }
     std::printf("  [PASS] Test A4 (NF4 + INT4Sym GEMV & ESIMD XMX GEMM aligned + odd: 0 errors)\n");
 }
 
