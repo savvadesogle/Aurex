@@ -1058,7 +1058,7 @@ struct Esimd4BitGemm16x128Kernel {
 
         constexpr esimd::properties props_a{
             esimd::alignment<32>,
-            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L1<esimd::cache_hint::uncached>,
             esimd::cache_hint_L2<esimd::cache_hint::cached>};
         constexpr esimd::properties props_w64{
             esimd::alignment<64>,
@@ -1229,7 +1229,7 @@ SYCL_ESIMD_FUNCTION void run_int4sym_16x128_factored(
 
         constexpr esimd::properties props_a{
             esimd::alignment<32>,
-            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L1<esimd::cache_hint::uncached>,
             esimd::cache_hint_L2<esimd::cache_hint::cached>};
         constexpr esimd::properties props_w64{
             esimd::alignment<64>,
@@ -1438,7 +1438,7 @@ struct EsimdInt4SymGemm16x256Kernel {
 
         constexpr esimd::properties props_a{
             esimd::alignment<32>,
-            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L1<esimd::cache_hint::uncached>,
             esimd::cache_hint_L2<esimd::cache_hint::cached>};
         constexpr esimd::properties props_w{
             esimd::alignment<64>,
@@ -1641,7 +1641,7 @@ struct EsimdInt4SymGemm16x256DualKernel {
 
         constexpr esimd::properties props_a{
             esimd::alignment<32>,
-            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L1<esimd::cache_hint::uncached>,
             esimd::cache_hint_L2<esimd::cache_hint::cached>};
         constexpr esimd::properties props_w{
             esimd::alignment<64>,
