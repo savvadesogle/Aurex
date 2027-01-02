@@ -285,6 +285,16 @@ bool gemm_w4a8_int4_split2_bf16(Context& ctx, const TensorView& A_s8,
                                 const TensorView& C2_bf16,
                                 int group_size = 64, bool s4_ba = false);
 
+// Q7 256x128 Split-K=2 GEMM writing FP16 1/64-prescaled partials P_f16[2, M, N]
+// for fused reduction inside post_norm_residual_and_rmsnorm_quant_s8 (zero standalone reduce pass).
+// Returns false if ineligible (caller falls back to gemm_w4a8_int4_bf16).
+bool gemm_w4a8_int4_splitk2_fp16(Context& ctx, const TensorView& A_s8,
+                                 const TensorView& A_row_scales_f32,
+                                 const TensorView& W_packed_u8,
+                                 const TensorView& W_scales,
+                                 const TensorView& P_f16,
+                                 int group_size = 64, bool s4_ba = false);
+
 // Fused W4A8 (s8 x s4) Gate+Up+SwiGLU ESIMD XMX Prefill GEMM:
 //   Out_bf16[M, N] = SiLU(A_s8 @ W_gate^T * S_gate * A_row_scales) * (A_s8 @ W_up^T * S_up * A_row_scales)
 // where W_gate_up_packed_u8 is [2*N, K/2] and S_gate_up is [2*N, K/group_size] (BF16 or F32).

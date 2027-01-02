@@ -2388,7 +2388,7 @@ struct FusedS4S8_256x64_Q7SwigluKernel {
     }
 };
 
-template <bool SplitOut>
+template <bool SplitOut, bool RasterG8 = true, int SplitK = 1>
 struct FusedS4S8_256x128_Q7GemmKernel {
     static constexpr int kBM = 256;
     static constexpr int kBN = 128;
@@ -2404,10 +2404,12 @@ struct FusedS4S8_256x128_Q7GemmKernel {
     const float* col_scales;
     bf16* C1;
     bf16* C2;
+    sycl::half* P_f16;
     int M;
     int N1;
     int N2;
     int K;
+    int grid_m;
     int grid_n;
     int swizzle;
 
@@ -2418,14 +2420,26 @@ struct FusedS4S8_256x128_Q7GemmKernel {
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlm>();
-        const int gid = static_cast<int>(it.get_group(0));
+        const int gid_all = static_cast<int>(it.get_group(0));
         const int tid = static_cast<int>(it.get_local_linear_id());
-        const int swz_band = swizzle * grid_n;
-        const int band = gid / swz_band;
-        const int rem = gid % swz_band;
-        const int bm = band * swizzle + rem % swizzle;
-        const int bn_raw = rem / swizzle;
-        const int bn = (band & 1) ? (grid_n - 1 - bn_raw) : bn_raw;
+        const int sk = (SplitK == 1) ? 0 : (gid_all % SplitK);
+        const int gid = (SplitK == 1) ? gid_all : (gid_all / SplitK);
+        int bm, bn;
+        if constexpr (RasterG8) {
+            constexpr int G = 8;
+            const int grp = gid / (grid_m * G);
+            const int rem = gid % (grid_m * G);
+            bm = rem % grid_m;
+            bn = grp * G + (rem / grid_m);
+            if (bn >= grid_n) return;
+        } else {
+            const int swz_band = swizzle * grid_n;
+            const int band = gid / swz_band;
+            const int rem = gid % swz_band;
+            bm = band * swizzle + rem % swizzle;
+            const int bn_raw = rem / swizzle;
+            bn = (band & 1) ? (grid_n - 1 - bn_raw) : bn_raw;
+        }
 
         const int tid_m = tid >> 3;
         const int tid_n = tid & 7;
@@ -2440,7 +2454,10 @@ struct FusedS4S8_256x128_Q7GemmKernel {
         const size_t k_stride = static_cast<size_t>(K);
         const size_t half_k = static_cast<size_t>(K >> 1);
         const size_t num_groups = static_cast<size_t>(K >> 6);
-        const int nk = K >> 6;
+        const int nk_total = K >> 6;
+        const int nk_per_sk = nk_total / SplitK;
+        const int kt_start = sk * nk_per_sk;
+        const int nk = (sk == SplitK - 1) ? (nk_total - kt_start) : nk_per_sk;
         constexpr esimd::properties props_a{
             esimd::alignment<64>,
             esimd::cache_hint_L1<esimd::cache_hint::cached>,
@@ -2458,7 +2475,8 @@ struct FusedS4S8_256x128_Q7GemmKernel {
         const uint8_t* w_base = W_s4 + static_cast<size_t>(w_col_base) * half_k;
         const size_t s_base = static_cast<size_t>(w_col_base) * num_groups;
 
-        auto load_stage = [&](int kt) SYCL_ESIMD_FUNCTION {
+        auto load_stage = [&](int kt_rel) SYCL_ESIMD_FUNCTION {
+            const int kt = kt_start + kt_rel;
             const size_t ko = static_cast<size_t>(kt) << 6;
             const size_t wo = static_cast<size_t>(kt) << 5;
 #pragma unroll
@@ -2469,7 +2487,7 @@ struct FusedS4S8_256x128_Q7GemmKernel {
 #pragma unroll
             for (int c = 0; c < 4; ++c)
                 w_reg[c] = esimd::block_load<uint8_t, 32>(w_base + static_cast<size_t>(c) * half_k + wo, props_w);
-            if ((kt & 3) == 0) {
+            if ((kt_rel & 3) == 0) {
                 const uint16_t* sp = W_scales_q7 + s_base + kt;
 #pragma unroll
                 for (int c = 0; c < 4; ++c)
@@ -2586,36 +2604,60 @@ struct FusedS4S8_256x128_Q7GemmKernel {
         compute_ks(((nk - 1) & 1) * kStage, 1);
 
         const int col_global = bn * kBN + tid_n * 16;
-        bf16* C_out = C1;
-        int out_stride = N1;
-        int out_col = col_global;
-        if constexpr (SplitOut) {
-            if (col_global >= N1) {
-                C_out = C2;
-                out_stride = N2;
-                out_col = col_global - N1;
-            }
-        }
-        auto csc = esimd::block_load<float, 16>(col_scales + col_global, esimd::properties{esimd::alignment<4>});
         constexpr esimd::properties pst32{
             esimd::alignment<32>,
             esimd::cache_hint_L1<esimd::cache_hint::write_back>,
             esimd::cache_hint_L2<esimd::cache_hint::write_back>};
+        if constexpr (SplitK == 1) {
+            bf16* C_out = C1;
+            int out_stride = N1;
+            int out_col = col_global;
+            if constexpr (SplitOut) {
+                if (col_global >= N1) {
+                    C_out = C2;
+                    out_stride = N2;
+                    out_col = col_global - N1;
+                }
+            }
+            auto csc = esimd::block_load<float, 16>(col_scales + col_global, esimd::properties{esimd::alignment<4>});
 #pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            const int row0 = bm * kBM + half * 128 + tid_m * 32;
-            auto rscales = esimd::block_load<float, 32>(A_scales + row0, esimd::properties{esimd::alignment<4>});
+            for (int half = 0; half < 2; ++half) {
+                const int row0 = bm * kBM + half * 128 + tid_m * 32;
+                auto rscales = esimd::block_load<float, 32>(A_scales + row0, esimd::properties{esimd::alignment<4>});
 #pragma unroll
-            for (int h = 0; h < 4; ++h) {
+                for (int h = 0; h < 4; ++h) {
 #pragma unroll
-                for (int m = 0; m < 8; ++m) {
-                    const float rs = rscales[h * 8 + m];
-                    esimd_simd<float, 16> rf;
-                    rf.select<8, 1>(0) = esimd::convert<float>(g[half * 4 + h][0].select<8, 1>(m * 8).read()) * rs;
-                    rf.select<8, 1>(8) = esimd::convert<float>(g[half * 4 + h][1].select<8, 1>(m * 8).read()) * rs;
-                    esimd::block_store<bf16, 16>(
-                        C_out + static_cast<size_t>(row0 + h * 8 + m) * static_cast<size_t>(out_stride) + out_col,
-                        esimd::convert<bf16>(rf * csc), pst32);
+                    for (int m = 0; m < 8; ++m) {
+                        const float rs = rscales[h * 8 + m];
+                        esimd_simd<float, 16> rf;
+                        rf.select<8, 1>(0) = esimd::convert<float>(g[half * 4 + h][0].select<8, 1>(m * 8).read()) * rs;
+                        rf.select<8, 1>(8) = esimd::convert<float>(g[half * 4 + h][1].select<8, 1>(m * 8).read()) * rs;
+                        esimd::block_store<bf16, 16>(
+                            C_out + static_cast<size_t>(row0 + h * 8 + m) * static_cast<size_t>(out_stride) + out_col,
+                            esimd::convert<bf16>(rf * csc), pst32);
+                    }
+                }
+            }
+        } else {
+            // Exact power-of-2 1/64 prescale keeps FP16 partials well inside finite range.
+            sycl::half* P_out = P_f16 + static_cast<size_t>(sk) * static_cast<size_t>(M) * static_cast<size_t>(N1);
+            auto csc = esimd::block_load<float, 16>(col_scales + col_global, esimd::properties{esimd::alignment<4>}) * 0.015625f;
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int row0 = bm * kBM + half * 128 + tid_m * 32;
+                auto rscales = esimd::block_load<float, 32>(A_scales + row0, esimd::properties{esimd::alignment<4>});
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+#pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        const float rs = rscales[h * 8 + m];
+                        esimd_simd<float, 16> rf;
+                        rf.select<8, 1>(0) = esimd::convert<float>(g[half * 4 + h][0].select<8, 1>(m * 8).read()) * rs;
+                        rf.select<8, 1>(8) = esimd::convert<float>(g[half * 4 + h][1].select<8, 1>(m * 8).read()) * rs;
+                        esimd::block_store<sycl::half, 16>(
+                            P_out + static_cast<size_t>(row0 + h * 8 + m) * static_cast<size_t>(N1) + col_global,
+                            esimd::convert<sycl::half>(rf * csc), pst32);
+                    }
                 }
             }
         }
@@ -2843,12 +2885,12 @@ std::string dispatch_gemm_w4a8(
             const int gm256 = M / 256;
             const int gn128 = N / 128;
             const int swz256 = std::min(gm256, 8);
-            const size_t wgs256 = static_cast<size_t>(gm256) * static_cast<size_t>(gn128);
+            const size_t wgs256 = static_cast<size_t>((gn128 + 7) / 8) * 8u * static_cast<size_t>(gm256);
             ctx.sycl_queue().parallel_for(
                 sycl::nd_range<1>(sycl::range<1>(wgs256 * 32), sycl::range<1>(32)),
-                FusedS4S8_256x128_Q7GemmKernel<false>{
-                    a_ptr, as_ptr, w_ptr, q7.ws_q7, q7.col_scales, c_ptr, nullptr,
-                    M, N, 0, K, gn128, swz256});
+                FusedS4S8_256x128_Q7GemmKernel<false, true, 1>{
+                    a_ptr, as_ptr, w_ptr, q7.ws_q7, q7.col_scales, c_ptr, nullptr, nullptr,
+                    M, N, 0, K, gm256, gn128, swz256});
             return "w4a8_q7_gemm_256x128";
         }
     }
@@ -2951,12 +2993,68 @@ bool gemm_w4a8_int4_split2_bf16(Context& ctx, const TensorView& A_s8,
     const int gm256 = M / 256;
     const int gn128 = static_cast<int>(N_tot) / 128;
     const int swz256 = std::min(gm256, 8);
-    const size_t wgs256 = static_cast<size_t>(gm256) * static_cast<size_t>(gn128);
+    const size_t wgs256 = static_cast<size_t>((gn128 + 7) / 8) * 8u * static_cast<size_t>(gm256);
     ctx.sycl_queue().parallel_for(
         sycl::nd_range<1>(sycl::range<1>(wgs256 * 32), sycl::range<1>(32)),
-        FusedS4S8_256x128_Q7GemmKernel<true>{
-            a_ptr, as_ptr, w_ptr, q7.ws_q7, q7.col_scales, c1_ptr, c2_ptr,
-            M, N1, N2, K, gn128, swz256});
+        FusedS4S8_256x128_Q7GemmKernel<true, true, 1>{
+            a_ptr, as_ptr, w_ptr, q7.ws_q7, q7.col_scales, c1_ptr, c2_ptr, nullptr,
+            M, N1, N2, K, gm256, gn128, swz256});
+    return true;
+}
+
+bool gemm_w4a8_int4_splitk2_fp16(Context& ctx, const TensorView& A_s8,
+                                 const TensorView& A_row_scales_f32,
+                                 const TensorView& W_packed_u8,
+                                 const TensorView& W_scales,
+                                 const TensorView& P_f16,
+                                 int group_size, bool s4_ba) {
+    static const bool s_q7_sk2 = []() -> bool {
+        const char* v = std::getenv("AUREX_W4A8_Q7_SK2");
+        if (!v || !*v) return true;
+        return (*v != '0' && *v != 'f' && *v != 'F' && *v != 'n' && *v != 'N');
+    }();
+    if (!s_q7_sk2 || s4_ba || group_size != 64 || W_scales.dtype != DType::BF16) return false;
+    if (A_s8.dtype != DType::I8 || A_row_scales_f32.dtype != DType::F32 ||
+        W_packed_u8.dtype != DType::U8 || P_f16.dtype != DType::F16) return false;
+    if (!A_s8.valid() || !A_row_scales_f32.valid() || !W_packed_u8.valid() ||
+        !W_scales.valid() || !P_f16.valid()) return false;
+    const int64_t K64 = A_s8.shape[A_s8.ndim - 1];
+    const int64_t N64 = W_packed_u8.shape[0];
+    if (K64 <= 0 || (K64 % 64) != 0) return false;
+    const int64_t M64 = A_s8.numel() / K64;
+    const int nk = static_cast<int>(K64 >> 6);
+    // Split-K=2 halves nk; require each half >= 8 groups and divisible by 4 (K >= 1024, (nk/2)%4==0).
+    if (M64 < 256 || (M64 % 256) != 0 || (N64 % 128) != 0 || nk < 16 || ((nk / 2) & 3) != 0 || (nk & 1) != 0) {
+        return false;
+    }
+    if (W_packed_u8.shape[1] != K64 / 2 || W_scales.shape[0] != N64 || W_scales.shape[1] != K64 / 64 ||
+        P_f16.numel() < 2 * M64 * N64 || A_row_scales_f32.numel() != M64) {
+        return false;
+    }
+    const auto* a_ptr = static_cast<const int8_t*>(A_s8.data);
+    const auto* as_ptr = static_cast<const float*>(A_row_scales_f32.data);
+    const auto* w_ptr = static_cast<const uint8_t*>(W_packed_u8.data);
+    const void* ws_ptr = W_scales.data;
+    auto* p_ptr = static_cast<sycl::half*>(P_f16.data);
+    if (((reinterpret_cast<uintptr_t>(a_ptr) & 63u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(w_ptr) & 31u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(ws_ptr) & 3u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(p_ptr) & 31u) != 0u)) {
+        return false;
+    }
+    const int M = static_cast<int>(M64);
+    const int N = static_cast<int>(N64);
+    const int K = static_cast<int>(K64);
+    const auto& q7 = get_or_build_q7_scales(ctx, ws_ptr, N, nk);
+    const int gm256 = M / 256;
+    const int gn128 = N / 128;
+    const int swz256 = std::min(gm256, 8);
+    const size_t wgs256 = static_cast<size_t>((gn128 + 7) / 8) * 8u * static_cast<size_t>(gm256) * 2u;
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(wgs256 * 32), sycl::range<1>(32)),
+        FusedS4S8_256x128_Q7GemmKernel<false, true, 2>{
+            a_ptr, as_ptr, w_ptr, q7.ws_q7, q7.col_scales, nullptr, nullptr, p_ptr,
+            M, N, 0, K, gm256, gn128, swz256});
     return true;
 }
 
