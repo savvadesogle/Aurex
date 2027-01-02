@@ -274,6 +274,17 @@ void gemm_w4a8_int4_bf16(Context& ctx, const TensorView& A_s8,
                          const TensorView& C_bf16,
                          int group_size = 64, bool s4_ba = false);
 
+// Fused split-output W4A8/Q7 GEMM writing C1[M, N1] and C2[M, N2] directly from
+// W[N1 + N2, K/2] in a single launch (used for fused qkv + attn_gate).
+// Returns false if ineligible (caller falls back to two gemm_w4a8_int4_bf16 calls).
+bool gemm_w4a8_int4_split2_bf16(Context& ctx, const TensorView& A_s8,
+                                const TensorView& A_row_scales_f32,
+                                const TensorView& W_packed_u8,
+                                const TensorView& W_scales,
+                                const TensorView& C1_bf16,
+                                const TensorView& C2_bf16,
+                                int group_size = 64, bool s4_ba = false);
+
 // Fused W4A8 (s8 x s4) Gate+Up+SwiGLU ESIMD XMX Prefill GEMM:
 //   Out_bf16[M, N] = SiLU(A_s8 @ W_gate^T * S_gate * A_row_scales) * (A_s8 @ W_up^T * S_up * A_row_scales)
 // where W_gate_up_packed_u8 is [2*N, K/2] and S_gate_up is [2*N, K/group_size] (BF16 or F32).
